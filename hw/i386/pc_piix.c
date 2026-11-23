@@ -53,6 +53,7 @@
 #include "hw/ide/ahci-pci.h"
 #include "hw/ide/ahci.h"
 #include "hw/ide/ide-dev.h"
+#include "hw/intc/i8259.h"
 #include "hw/core/irq.h"
 #include "system/kvm.h"
 #include "hw/i386/kvm/clock.h"
@@ -147,6 +148,79 @@ static Notifier atv_uhci_bar_notifier = {
  * piix_atv_slot_pirq[]); slots the board does not route keep the stock
  * i440FX swizzle.
  */
+/*
+ * ICH7 GPIO block.  The ATV1's autonomous system MCU is wired to these pins,
+ * and the Apple firmware programs the whole block during PEI/DXE.  The real
+ * chip is not modeled (there is no ICH7 south bridge in QEMU), so map a plain
+ * register file over the I/O window and log every write: that trace is the
+ * reference for the coreboot GPIO table.  Set ATV_GPIO_LOG=<path> to capture
+ * it.  Reads return the last value written (reset value 0), which is what a
+ * real, freshly reset ICH7 reports for these registers.
+ */
+#define ATV_GPIO_IO_BASE 0x500
+#define ATV_GPIO_IO_SIZE 0x40
+
+typedef struct ATVGPIOState {
+    uint32_t reg[ATV_GPIO_IO_SIZE / 4];
+    FILE *log;
+} ATVGPIOState;
+
+static uint64_t atv_gpio_read(void *opaque, hwaddr addr, unsigned size)
+{
+    ATVGPIOState *s = opaque;
+    uint32_t val = s->reg[addr >> 2];
+
+    val >>= (addr & 3) * 8;
+    if (size < 4) {
+        val &= (1u << (size * 8)) - 1;
+    }
+    return val;
+}
+
+static void atv_gpio_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
+{
+    ATVGPIOState *s = opaque;
+    unsigned shift = (addr & 3) * 8;
+    uint32_t mask = size >= 4 ? 0xffffffffu :
+                    ((1u << (size * 8)) - 1) << shift;
+
+    s->reg[addr >> 2] = (s->reg[addr >> 2] & ~mask) |
+                        (((uint32_t)val << shift) & mask);
+    if (s->log) {
+        fprintf(s->log, "w %03" HWADDR_PRIx " %u %08x -> %08x\n",
+                addr, size, (uint32_t)val, s->reg[addr >> 2]);
+    }
+}
+
+static const MemoryRegionOps atv_gpio_ops = {
+    .read = atv_gpio_read,
+    .write = atv_gpio_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+};
+
+/*
+ * ATV/ICH7: the 8259 INT output is wired to both the CPU LINT0 pin and
+ * IO-APIC pin 0.  QEMU's stock i440FX wiring only connects it to LINT0, so
+ * a guest that enables the GSI0 ExtINT route and masks LINT0 (as coreboot
+ * does in setup_i8259()) never receives PIC interrupts.  Split the PIC
+ * output here.  The IO-APIC half is resolved lazily because the IO-APIC is
+ * created after the 8259.
+ */
+typedef struct ATVPICIntSplit {
+    GSIState *gsi;
+    qemu_irq cpu_int;
+} ATVPICIntSplit;
+
+static void atv_pic_int_split(void *opaque, int n, int level)
+{
+    ATVPICIntSplit *s = opaque;
+
+    qemu_set_irq(s->cpu_int, level);
+    qemu_set_irq(s->gsi->ioapic_extint, level);
+}
+
 static int pc_atv_slot_get_pirq(PCIDevice *pci_dev, int pci_intx)
 {
     int slot = PCI_SLOT(pci_dev->devfn);
@@ -362,7 +436,21 @@ static void pc_init1(MachineState *machine, const char *pci_type)
 
 
     if (x86ms->pic == ON_OFF_AUTO_ON || x86ms->pic == ON_OFF_AUTO_AUTO) {
-        pc_i8259_create(isa_bus, gsi_state->i8259_irq);
+        if (pcms->car_size > 0 && tcg_enabled()) {
+            ATVPICIntSplit *split = g_new0(ATVPICIntSplit, 1);
+            qemu_irq *i8259;
+
+            split->gsi = gsi_state;
+            split->cpu_int = x86_allocate_cpu_irq();
+            i8259 = i8259_init(isa_bus,
+                               qemu_allocate_irq(atv_pic_int_split, split, 0));
+            for (i = 0; i < ISA_NUM_IRQS; i++) {
+                gsi_state->i8259_irq[i] = i8259[i];
+            }
+            g_free(i8259);
+        } else {
+            pc_i8259_create(isa_bus, gsi_state->i8259_irq);
+        }
     }
 
     ioapic_init_gsi(gsi_state, phb);
@@ -389,6 +477,23 @@ static void pc_init1(MachineState *machine, const char *pci_type)
                                         x86ms->gsi[PIIX_ATV_PIRQ_APIC_BASE + i]);
         }
         pci_bus_map_irqs(pcms->pcibus, pc_atv_slot_get_pirq);
+
+        {
+            const char *gpio_log = getenv("ATV_GPIO_LOG");
+            ATVGPIOState *gpio = g_new0(ATVGPIOState, 1);
+            MemoryRegion *gpio_io = g_new(MemoryRegion, 1);
+
+            if (gpio_log && *gpio_log) {
+                gpio->log = fopen(gpio_log, "w");
+                if (gpio->log) {
+                    setvbuf(gpio->log, NULL, _IOLBF, 0);
+                }
+            }
+            memory_region_init_io(gpio_io, NULL, &atv_gpio_ops, gpio,
+                                  "atv-ich7-gpio", ATV_GPIO_IO_SIZE);
+            memory_region_add_subregion(get_system_io(), ATV_GPIO_IO_BASE,
+                                        gpio_io);
+        }
 
         pci_create_simple(pcms->pcibus, -1, TYPE_ATV_NVIDIA_GPU);
 
@@ -833,6 +938,10 @@ DEFINE_PC_MACHINE(xenfv_4_2, "xenfv-4.2", pc_xen_hvm_init,
  * Register accesses are modelled sparsely (last value written wins, a few
  * power-on defaults) and can be logged verbatim with ATV_GPU_LOG=<file>,
  * which is how the driver's init/mode-set sequence is reverse engineered.
+ * The legacy 0xA0000-0xBFFFF VGA aperture aliases VRAM offset 0, and the
+ * BAR0 0x700000-0x7FFFFF PRAMIN window aliases the instance BAR, so both
+ * the VBIOS's RAMIN uploads and the text console live where the guest
+ * expects to find them.
  */
 OBJECT_DECLARE_SIMPLE_TYPE(ATVNvidiaGPUState, ATV_NVIDIA_GPU)
 
@@ -847,6 +956,24 @@ OBJECT_DECLARE_SIMPLE_TYPE(ATVNvidiaGPUState, ATV_NVIDIA_GPU)
 #define ATV_NVIDIA_REG_SLOTS   8192
 #define ATV_NVIDIA_LOG_MAX     400000
 
+/*
+ * BAR0 0x700000-0x7fffff is the legacy PRAMIN window.  On NV40 it is an
+ * alias of instance memory (the same storage the 16 MiB BAR3 exposes at
+ * offset 0), and the VBIOS uploads its RAMIN tables and init scripts
+ * there before starting the GPU.
+ */
+#define ATV_NVIDIA_PRAMIN_OFF  0x00700000
+#define ATV_NVIDIA_PRAMIN_SIZE 0x00100000
+
+/*
+ * The legacy VGA aperture at 0xA0000-0xBFFFF is decoded by the GPU and
+ * aliases the start of VRAM, which is where the VBIOS leaves the VGA
+ * workspace.  SeaBIOS's 0xB8000 text buffer therefore lives at VRAM
+ * offset 0x18000 and is visible both to the guest and to the renderer.
+ */
+#define ATV_NVIDIA_VGA_MEM_BASE 0x000a0000
+#define ATV_NVIDIA_VGA_MEM_SIZE 0x00020000
+
 typedef struct ATVNvidiaReg {
     uint32_t addr;
     uint32_t val;
@@ -857,10 +984,40 @@ struct ATVNvidiaGPUState {
     MemoryRegion regs;
     MemoryRegion fb;
     MemoryRegion inst;
+    MemoryRegion vga_io;
+    MemoryRegion vga_mem;
     ATVNvidiaReg reg[ATV_NVIDIA_REG_SLOTS];
     FILE *log;
     unsigned nlog;
     bool cfgdbg;
+    /*
+     * The VBIOS initialises the card through the legacy VGA register window
+     * and through NVIDIA's NBSI back door (index port 0x3d4, data port
+     * 0x3d0), long before it touches BAR0.  Without those windows the CRTC
+     * presence probe reads 0xff, the NBSI reads return 0xffffffff and the
+     * option ROM eventually returns through a garbage far pointer
+     * (ffff:ffff, i.e. linear 0x10ffef).
+     */
+    uint8_t crtc_index;
+    uint8_t crtc[0x100];
+    uint16_t crtc_latch;
+    uint8_t seq_index;
+    uint8_t seq[8];
+    uint8_t gfx_index;
+    uint8_t gfx[16];
+    uint8_t attr_index;
+    uint8_t attr[0x20];
+    bool attr_flip;
+    uint8_t misc;
+    uint8_t feature;
+    uint8_t dac_mask;
+    uint8_t dac_index;
+    uint8_t dac_sub;
+    uint8_t dac[0x100][3];
+    uint8_t vga_status;
+    uint32_t nbsi_sel;
+    uint32_t nbsi_addr;
+    bool iodebug;
     QemuConsole *con;
     QEMUTimer *timer;
     int disp_mode;
@@ -911,10 +1068,31 @@ static ATVNvidiaReg *atv_nvidia_slot(ATVNvidiaGPUState *s, uint32_t addr)
     return &s->reg[i];
 }
 
+static uint8_t *atv_nvidia_pramin(ATVNvidiaGPUState *s, uint32_t addr)
+{
+    return memory_region_get_ram_ptr(&s->inst) + (addr - ATV_NVIDIA_PRAMIN_OFF);
+}
+
+static bool atv_nvidia_in_pramin(uint32_t addr, unsigned size)
+{
+    return addr >= ATV_NVIDIA_PRAMIN_OFF &&
+           (uint64_t)addr + size <=
+           (uint64_t)ATV_NVIDIA_PRAMIN_OFF + ATV_NVIDIA_PRAMIN_SIZE;
+}
+
 static uint32_t atv_nvidia_reg32(ATVNvidiaGPUState *s, uint32_t addr)
 {
-    ATVNvidiaReg *r = atv_nvidia_slot(s, addr);
+    ATVNvidiaReg *r;
 
+    if (addr >= ATV_NVIDIA_PRAMIN_OFF &&
+        addr <= ATV_NVIDIA_PRAMIN_OFF + ATV_NVIDIA_PRAMIN_SIZE - 4) {
+        const uint8_t *p = atv_nvidia_pramin(s, addr);
+
+        return p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+               ((uint32_t)p[3] << 24);
+    }
+
+    r = atv_nvidia_slot(s, addr);
     if (r->addr == 0xFFFFFFFF) {
         /* power-on values the driver keys off before it writes anything */
         switch (addr) {
@@ -951,8 +1129,22 @@ static void atv_nvidia_regs_write(void *opaque, hwaddr addr, uint64_t val,
     uint32_t waddr = addr & ~3u;
     unsigned shift = (addr & 3) * 8;
     uint32_t mask = (size >= 4) ? 0xFFFFFFFFu : ((1u << (size * 8)) - 1) << shift;
-    ATVNvidiaReg *r = atv_nvidia_slot(s, waddr);
-    uint32_t cur = (r->addr == 0xFFFFFFFF) ? atv_nvidia_reg32(s, waddr) : r->val;
+    ATVNvidiaReg *r;
+    uint32_t cur;
+
+    if (atv_nvidia_in_pramin(addr, size)) {
+        uint8_t *p = atv_nvidia_pramin(s, addr);
+        unsigned i;
+
+        for (i = 0; i < size; i++) {
+            p[i] = (val >> (i * 8)) & 0xff;
+        }
+        atv_nvidia_log(s, 'w', addr, size, val);
+        return;
+    }
+
+    r = atv_nvidia_slot(s, waddr);
+    cur = (r->addr == 0xFFFFFFFF) ? atv_nvidia_reg32(s, waddr) : r->val;
 
     r->addr = waddr;
     r->val = (cur & ~mask) | ((uint32_t)val << shift & mask);
@@ -970,6 +1162,246 @@ static const MemoryRegionOps atv_nvidia_regs_ops = {
 };
 
 /*
+ * Legacy VGA / NBSI I/O window.
+ *
+ * The m63 VBIOS is an ordinary real-mode option ROM: its init code uses the
+ * VGA CRTC ports and NVIDIA's NBSI interface (0x3d4 selects an NBSI register,
+ * 0x3d0 carries 32-bit data) to bring the card up.  It only switches to BAR0
+ * MMIO after that.  The machine has no VGA device (-vga none), so every one
+ * of those ports used to read 0xff:
+ *
+ *   - the CRTC probe writes 0xaa0d to 0x3d4 and expects to read it back; with
+ *     0xff it retries ~130k times and then takes a broken fallback path;
+ *   - the NBSI reads return 0xffffffff, which the ROM uses as a size/pointer
+ *     and finally as a far return address (ffff:ffff -> linear 0x10ffef).
+ *
+ * NBSI is a window onto the same register file as BAR0, so the model keeps a
+ * small VGA register file for the legacy ports and forwards 0x3d0 accesses to
+ * atv_nvidia_reg32()/atv_nvidia_regs_write().
+ */
+#define ATV_VGA_IO_BASE 0x3b0
+#define ATV_VGA_IO_SIZE 0x30
+
+#define ATV_NBSI_ADDR 0x338
+#define ATV_NBSI_READ 0x538
+#define ATV_NBSI_WRITE 0x738
+
+static uint64_t atv_nvidia_vga_io_read(void *opaque, hwaddr addr,
+                                       unsigned size)
+{
+    ATVNvidiaGPUState *s = opaque;
+    uint32_t port = ATV_VGA_IO_BASE + addr;
+    uint64_t val = 0;
+
+    switch (port) {
+    case 0x3b4:
+    case 0x3d4:
+        val = (size == 2) ? s->crtc_latch : s->crtc_index;
+        break;
+    case 0x3b5:
+    case 0x3d5:
+        val = s->crtc[s->crtc_index];
+        break;
+    case 0x3c0:
+        val = s->attr_flip ? s->attr[s->attr_index] : s->attr_index;
+        break;
+    case 0x3c1:
+        val = s->attr[s->attr_index & 0x1f];
+        break;
+    case 0x3c2:
+    case 0x3c3:
+    case 0x3cc:
+    case 0x3cd:
+        val = s->misc;
+        break;
+    case 0x3c4:
+        val = s->seq_index;
+        break;
+    case 0x3c5:
+        val = s->seq[s->seq_index & 7];
+        break;
+    case 0x3c6:
+        val = s->dac_mask;
+        break;
+    case 0x3c7:
+        val = s->dac_index;
+        break;
+    case 0x3c8:
+        val = s->dac_index;
+        break;
+    case 0x3c9:
+        val = s->dac[s->dac_index][s->dac_sub];
+        if (++s->dac_sub == 3) {
+            s->dac_sub = 0;
+            s->dac_index++;
+        }
+        break;
+    case 0x3ca:
+    case 0x3cb:
+        val = s->feature;
+        break;
+    case 0x3ce:
+        val = s->gfx_index;
+        break;
+    case 0x3cf:
+        val = s->gfx[s->gfx_index & 0xf];
+        break;
+    case 0x3d0:
+    case 0x3d1:
+    case 0x3d2:
+    case 0x3d3:
+        if (s->nbsi_sel == ATV_NBSI_READ ||
+            s->nbsi_sel == ATV_NBSI_WRITE) {
+            val = atv_nvidia_reg32(s, s->nbsi_addr);
+            atv_nvidia_log(s, 'r', s->nbsi_addr, 4, val);
+        } else if (s->nbsi_sel == ATV_NBSI_ADDR) {
+            val = s->nbsi_addr;
+        }
+        if (size < 4) {
+            val >>= (addr & 3) * 8;
+            val &= (1u << (size * 8)) - 1;
+        }
+        break;
+    case 0x3da:
+    case 0x3db:
+        /*
+         * Input Status 1.  The ROM uses it as a timing source (and to reset
+         * the attribute-controller flip-flop), not as a polled ready bit, so
+         * toggling display-enable and vertical-retrace is enough.
+         */
+        s->attr_flip = false;
+        s->vga_status ^= 0x09;
+        val = s->vga_status;
+        break;
+    default:
+        break;
+    }
+    if (s->iodebug) {
+        error_report("atv-gpu vga r port=%03x size=%u -> %0*" PRIx64,
+                     port, size, size * 2, val);
+    }
+    return val;
+}
+
+static void atv_nvidia_vga_io_write(void *opaque, hwaddr addr, uint64_t val,
+                                    unsigned size)
+{
+    ATVNvidiaGPUState *s = opaque;
+    uint32_t port = ATV_VGA_IO_BASE + addr;
+
+    if (s->iodebug) {
+        error_report("atv-gpu vga w port=%03x size=%u <- %0*" PRIx64,
+                     port, size, size * 2, val);
+    }
+    switch (port) {
+    case 0x3b4:
+    case 0x3d4:
+        if (size == 2 && (val == ATV_NBSI_ADDR ||
+                          val == ATV_NBSI_READ ||
+                          val == ATV_NBSI_WRITE)) {
+            s->nbsi_sel = val;
+            s->crtc_latch = val;
+        } else if (size == 2) {
+            s->crtc_index = val & 0xff;
+            s->crtc[s->crtc_index] = (val >> 8) & 0xff;
+            s->crtc_latch = val;
+        } else {
+            s->crtc_index = val & 0xff;
+            s->crtc_latch = (s->crtc_latch & 0xff00) | s->crtc_index;
+        }
+        break;
+    case 0x3b5:
+    case 0x3d5:
+        s->crtc[s->crtc_index] = val;
+        s->crtc_latch = (s->crtc_latch & 0x00ff) | ((val & 0xff) << 8);
+        break;
+    case 0x3c0:
+        if (!s->attr_flip) {
+            s->attr_index = val & 0x1f;
+        } else {
+            s->attr[s->attr_index] = val;
+        }
+        s->attr_flip = !s->attr_flip;
+        break;
+    case 0x3c2:
+    case 0x3c3:
+        s->misc = val;
+        break;
+    case 0x3c4:
+        if (size == 2) {
+            s->seq_index = val & 0xff;
+            s->seq[s->seq_index & 7] = (val >> 8) & 0xff;
+        } else {
+            s->seq_index = val;
+        }
+        break;
+    case 0x3c5:
+        s->seq[s->seq_index & 7] = val;
+        break;
+    case 0x3c6:
+        s->dac_mask = val;
+        break;
+    case 0x3c7:
+    case 0x3c8:
+        s->dac_index = val;
+        s->dac_sub = 0;
+        break;
+    case 0x3c9:
+        s->dac[s->dac_index][s->dac_sub] = val;
+        if (++s->dac_sub == 3) {
+            s->dac_sub = 0;
+            s->dac_index++;
+        }
+        break;
+    case 0x3ca:
+    case 0x3cb:
+        s->feature = val;
+        break;
+    case 0x3ce:
+        if (size == 2) {
+            s->gfx_index = val & 0xff;
+            s->gfx[s->gfx_index & 0xf] = (val >> 8) & 0xff;
+        } else {
+            s->gfx_index = val;
+        }
+        break;
+    case 0x3cf:
+        s->gfx[s->gfx_index & 0xf] = val;
+        break;
+    case 0x3d0:
+    case 0x3d1:
+    case 0x3d2:
+    case 0x3d3:
+        if (s->nbsi_sel == ATV_NBSI_ADDR) {
+            if (size >= 4) {
+                s->nbsi_addr = val;
+            } else {
+                unsigned shift = (addr & 3) * 8;
+                uint32_t mask = ((1u << (size * 8)) - 1) << shift;
+
+                s->nbsi_addr = (s->nbsi_addr & ~mask) |
+                               (((uint32_t)val << shift) & mask);
+            }
+        } else if (s->nbsi_sel == ATV_NBSI_WRITE) {
+            atv_nvidia_regs_write(s, s->nbsi_addr + (addr & 3), val, size);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+static const MemoryRegionOps atv_nvidia_vga_io_ops = {
+    .read = atv_nvidia_vga_io_read,
+    .write = atv_nvidia_vga_io_write,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 4,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
+
+/*
  * Display output.
  *
  * On the real machine the panel stays dark until the OS initialises the
@@ -978,7 +1410,9 @@ static const MemoryRegionOps atv_nvidia_regs_ops = {
  * kernel's first console is the legacy text one (it writes 80x35 cells to
  * 0xB8000), and once a linear framebuffer exists the pixels land in the BAR1
  * aperture.  Both sources are rendered here, so the machine has a picture (and
- * `screendump` works even with -display none).
+ * `screendump` works even with -display none).  The 0xB8000 text buffer is
+ * reached through the GPU's legacy VGA aperture, which aliases VRAM offset 0,
+ * so this is the same memory the guest writes.
  *
  *   ATV_GPU_DISPLAY=text   render the 0xB8000 text console (default)
  *   ATV_GPU_DISPLAY=vram   render BAR1 as a linear framebuffer instead of text
@@ -1150,8 +1584,12 @@ static bool atv_nvidia_vram_written(ATVNvidiaGPUState *s)
      * first pages stay zero while the picture is definitely there.  The
      * decision is sticky - flipping back to the (empty) text console would
      * blank the window as soon as the console clears itself.
+     *
+     * Skip the first 128 KiB: that is the legacy VGA workspace, which is
+     * nonzero as soon as SeaBIOS writes its text console even though no
+     * linear framebuffer exists.
      */
-    for (size_t i = 0; i < ATV_NVIDIA_FB_SIZE; i += 4096) {
+    for (size_t i = ATV_NVIDIA_VGA_MEM_SIZE; i < ATV_NVIDIA_FB_SIZE; i += 4096) {
         if (p[i]) {
             s->vram_seen = true;
             return true;
@@ -1440,12 +1878,36 @@ static void atv_nvidia_gpu_realize(PCIDevice *pci_dev, Error **errp)
     pci_register_bar(&s->dev, 1, PCI_BASE_ADDRESS_MEM_PREFETCH |
                                   PCI_BASE_ADDRESS_MEM_TYPE_64, &s->fb);
 
+    /*
+     * Decode the legacy VGA aperture.  The VBIOS leaves the VGA workspace at
+     * the start of VRAM (it never programs NV_PCRTC_START in the captured
+     * init sequence), so 0xA0000-0xBFFFF is a window onto VRAM offset 0 and
+     * the 0xB8000 text buffer lives at VRAM offset 0x18000.
+     */
+    memory_region_init_alias(&s->vga_mem, OBJECT(s), "atv-nvidia-vga-mem",
+                             &s->fb, 0, ATV_NVIDIA_VGA_MEM_SIZE);
+    memory_region_add_subregion_overlap(get_system_memory(),
+                                        ATV_NVIDIA_VGA_MEM_BASE,
+                                        &s->vga_mem, 1);
+
     memory_region_init_ram(&s->inst, OBJECT(s), "atv-nvidia-inst",
                            ATV_NVIDIA_INST_SIZE, errp);
     if (*errp) {
         return;
     }
     pci_register_bar(&s->dev, 3, PCI_BASE_ADDRESS_MEM_TYPE_64, &s->inst);
+
+    /*
+     * The option ROM talks to the card through the legacy VGA window and the
+     * NBSI index/data pair before it uses BAR0.  Map that window here; the
+     * machine has no other VGA device, so the ports are free.
+     */
+    s->misc = 0x67;             /* colour, 0x3d4 CRTC, RAM enabled */
+    s->dac_mask = 0xff;
+    s->iodebug = getenv("ATV_GPU_IODEBUG") != NULL;
+    memory_region_init_io(&s->vga_io, OBJECT(s), &atv_nvidia_vga_io_ops, s,
+                          "atv-nvidia-vga-io", ATV_VGA_IO_SIZE);
+    memory_region_add_subregion(get_system_io(), ATV_VGA_IO_BASE, &s->vga_io);
 
     /* pci_qdev_realize() loads the ROM bar contents after this hook runs */
     if (rom && *rom) {

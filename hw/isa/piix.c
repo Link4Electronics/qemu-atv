@@ -383,6 +383,21 @@ static void piix_reset(DeviceState *dev)
         for (i = 0; i < PIIX_ATV_NUM_PIRQS; i++) {
             pci_conf[PIIX_ATV_PIRQCA + i] = def[i];
         }
+
+        /* ICH7 reset values for the LPC configuration registers that the
+         * guest's i82801gx driver (and its ACPI tables) expect: PMBASE at
+         * 0x400, GPIOBASE at 0x500 and RCBA at 0xfed1c000, all enabled.
+         * The PIIX3 XBCS reset value at 0x4c is replaced by ICH7 GPIO_CNTL
+         * (GPIO_EN), which is what the same offset means on this chip. */
+        pci_conf[0x40] = 0x01;
+        pci_conf[0x41] = 0x04;
+        pci_conf[0x48] = 0x01;
+        pci_conf[0x49] = 0x05;
+        pci_conf[0x4c] = 0x10;
+        pci_conf[0xf0] = 0x01;
+        pci_conf[0xf1] = 0xc0;
+        pci_conf[0xf2] = 0xd1;
+        pci_conf[0xf3] = 0xfe;
     }
     pci_conf[0x69] = 0x02;
     pci_conf[0x70] = 0x80;
@@ -708,6 +723,14 @@ static const TypeInfo piix_pci_type_info = {
 
 static void piix3_realize(PCIDevice *dev, Error **errp)
 {
+    PIIXState *d = PIIX_PCI_DEVICE(dev);
+
+    if (d->atv_pirq) {
+        /* The ATV1's LPC function is an ICH7-M (82801GBM), not a PIIX3.
+         * Guests bind their i82801gx driver on this ID; the PIIX3 model
+         * implements the register subset that driver touches. */
+        pci_config_set_device_id(dev->config, 0x27b9);
+    }
     pci_piix_realize(dev, TYPE_PIIX3_USB_UHCI, errp);
 }
 

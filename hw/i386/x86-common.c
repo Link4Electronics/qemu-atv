@@ -518,6 +518,10 @@ void ioapic_init_gsi(GSIState *gsi_state, Object *parent)
     for (i = 0; i < IOAPIC_NUM_PINS; i++) {
         gsi_state->ioapic_irq[i] = qdev_get_gpio_in(dev, i);
     }
+    if (!kvm_ioapic_in_kernel()) {
+        gsi_state->ioapic_extint =
+            qdev_get_gpio_in_named(dev, "extint", 0);
+    }
 }
 
 DeviceState *ioapic_init_secondary(GSIState *gsi_state)

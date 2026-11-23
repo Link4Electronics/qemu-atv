@@ -196,6 +196,37 @@ static void ioapic_set_irq(void *opaque, int vector, int level)
     }
 }
 
+/*
+ * Dedicated input for the 8259 INT output.  ioapic_set_irq() maps its
+ * input 0 to redirection entry 2 (ISA IRQ0 -> GSI 2), so it cannot drive
+ * entry 0, which is where the legacy PIC is connected on real hardware
+ * (and where the GSI0 ExtINT route lives).  Machines that model that wire
+ * use this input instead.
+ */
+static void ioapic_set_irq_extint(void *opaque, int n, int level)
+{
+    IOAPICCommonState *s = opaque;
+    uint64_t entry = s->ioredtbl[0];
+
+    trace_ioapic_set_irq(0, level);
+    ioapic_stat_update_irq(s, 0, level);
+
+    if (((entry >> IOAPIC_LVT_TRIGGER_MODE_SHIFT) & 1) ==
+        IOAPIC_TRIGGER_LEVEL) {
+        if (level) {
+            s->irr |= 1;
+            if (!(entry & IOAPIC_LVT_REMOTE_IRR)) {
+                ioapic_service(s);
+            }
+        } else {
+            s->irr &= ~1;
+        }
+    } else if (level && !(entry & IOAPIC_LVT_MASKED)) {
+        s->irr |= 1;
+        ioapic_service(s);
+    }
+}
+
 static void ioapic_update_kvm_routes(IOAPICCommonState *s)
 {
 #ifdef ACCEL_GSI_IRQFD_POSSIBLE
@@ -470,6 +501,7 @@ static void ioapic_realize(DeviceState *dev, Error **errp)
         timer_new_ns(QEMU_CLOCK_VIRTUAL, delayed_ioapic_service_cb, s);
 
     qdev_init_gpio_in(dev, ioapic_set_irq, IOAPIC_NUM_PINS);
+    qdev_init_gpio_in_named(dev, ioapic_set_irq_extint, "extint", 1);
 
     ioapics[ioapic_no] = s;
     s->machine_done.notify = ioapic_machine_done_notify;
