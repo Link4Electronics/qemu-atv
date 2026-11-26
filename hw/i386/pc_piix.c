@@ -144,6 +144,31 @@ static Notifier atv_uhci_bar_notifier = {
 };
 
 /*
+ * QEMU keeps the PIIX4 ACPI PM block in function 3 of the south bridge, while
+ * the ICH7 (and coreboot's FADT) keeps it in the LPC function at the base
+ * programmed into 00:1f.0 config 0x40.  Point the PM device at the ICH7 base
+ * (0x400) and enable its I/O window, after every reset.
+ */
+static PCIDevice *atv_pm;
+
+static void atv_pm_base_reset(void *opaque)
+{
+    PCIDevice *pm = opaque;
+
+    pm->config_write(pm, 0x40, 0x401, 2);
+    pm->config_write(pm, 0x80, 0x01, 1);
+}
+
+static void atv_pm_base_notify(Notifier *notifier, void *data)
+{
+    qemu_register_reset(atv_pm_base_reset, atv_pm);
+}
+
+static Notifier atv_pm_base_notifier = {
+    .notify = atv_pm_base_notify,
+};
+
+/*
  * ATV1 slot -> PIRQ wiring, straight from the firmware's DSDT _PRT (see
  * piix_atv_slot_pirq[]); slots the board does not route keep the stock
  * i440FX swizzle.
@@ -527,6 +552,10 @@ static void pc_init1(MachineState *machine, const char *pci_type)
          */
         atv_uhci = uhci;
         qemu_add_machine_init_done_notifier(&atv_uhci_bar_notifier);
+        if (piix4_pm) {
+            atv_pm = PCI_DEVICE(piix4_pm);
+            qemu_add_machine_init_done_notifier(&atv_pm_base_notifier);
+        }
         {
             USBBus *atv_usb;
             atv_usb = USB_BUS(object_resolve_type_unambiguous(
@@ -946,7 +975,7 @@ DEFINE_PC_MACHINE(xenfv_4_2, "xenfv-4.2", pc_xen_hvm_init,
 OBJECT_DECLARE_SIMPLE_TYPE(ATVNvidiaGPUState, ATV_NVIDIA_GPU)
 
 #define ATV_NVIDIA_DEVICE_G72M 0x01d7   /* GeForce Go 7300 */
-#define ATV_NVIDIA_CHIPSET     0x0460   /* NV46 / G72M, PMC_BOOT_0[20:27] */
+#define ATV_NVIDIA_CHIPSET     0x046    /* NV46 / G72M, PMC_BOOT_0[20:27] */
 #define ATV_NVIDIA_REGS_SIZE   0x01000000  /* 16 MiB  BAR0  */
 #define ATV_NVIDIA_FB_SIZE     0x04000000  /* 64 MiB VRAM (BAR1 aperture) */
 #define ATV_NVIDIA_INST_SIZE   0x01000000  /* 16 MiB  BAR3  */
